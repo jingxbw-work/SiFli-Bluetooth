@@ -1102,8 +1102,11 @@ void bt_avrcp_get_capabilities_confirm(bts2_app_stru *bts2_app_data, BTS2S_AVRCP
                     else if ((event == AVRCP_VENDOR_DEPENDENT_EVENT_VOLUME_CHANGED) && (role == AVRCP_TG))
                     {
                         U8 idx = bt_avrcp_get_connection_by_addr(bts2_app_data, &avrcmsg->bd);
-                        bts2_app_data->avrcp_inst.conn[idx].rmt_abs_sup = 1;
-                        bt_avrcp_volume_register_request(bts2_app_data, &avrcmsg->bd);
+                        if (idx < CFG_MAX_AVRCP_CONN_NUM)
+                        {
+                            bts2_app_data->avrcp_inst.conn[idx].rmt_abs_sup = 1;
+                            bt_avrcp_volume_register_request(bts2_app_data, &avrcmsg->bd);
+                        }
                     }
                     else if ((AVRCP_VENDOR_DEPENDENT_EVENT_PLAYBACK_POS_CHANGED == event) && (role == AVRCP_CT))
                     {
@@ -1598,6 +1601,12 @@ bt_err_t bt_avrcp_set_absolute_volume_request(bts2_app_stru *bts2_app_data, BTS2
 {
     U8 idx = bt_avrcp_get_connection_by_addr(bts2_app_data, bd);
 
+    if (idx == CFG_MAX_AVRCP_CONN_NUM)
+    {
+        USER_TRACE("avrcp is not connected\n");
+        return BT_ERROR_DISCONNECTED;
+    }
+
     if (!bts2_app_data->avrcp_inst.conn[idx].rmt_abs_sup)
     {
         return BT_ERROR_UNSUPPORTED;
@@ -1607,15 +1616,9 @@ bt_err_t bt_avrcp_set_absolute_volume_request(bts2_app_stru *bts2_app_data, BTS2
     {
         return BT_ERROR_STATE;
     }
-    else if (idx == CFG_MAX_AVRCP_CONN_NUM)
-    {
-        USER_TRACE("avrcp is not connected\n");
-        return BT_ERROR_DISCONNECTED;
-    }
     else
     {
-        U8 data_len = 9;
-        U8 *data = malloc(data_len);
+        U8 data[9];
 
         memcpy(data, VENDOR_DEPENDENT_BLUETOOTH_SIG_ID, 4);
         *(data + 4) = AVRCP_VENDOR_DEPENDENT_PDU_ID_SET_ABSOLUTE_VOLUME;
@@ -1626,18 +1629,17 @@ bt_err_t bt_avrcp_set_absolute_volume_request(bts2_app_stru *bts2_app_data, BTS2
         *(data + 7) = 1;
 
         // parameter
-        *(data + 8) = volume;
+        *(data + 8) = volume & 0x7Fu;
 
+        bts2_app_data->avrcp_inst.abs_volume_pending = 1;
         avrcp_cmd_data_req_ext(bd, bts2_app_data->phdl,
                                ASSIGN_TLABEL,
                                BT_UUID_AVRCP_CT,
                                AVRCP_CR_CTRL,
                                AVRCP_VENDOR_DEPENDENT_SUBUNIT_TYPE,
                                AVRCP_VENDOR_DEPENDENT_SUBUNIT_ID,
-                               data_len,
+                               sizeof(data),
                                data);
-        bts2_app_data->avrcp_inst.abs_volume_pending = 1;
-        free(data);
         return BT_EOK;
     }
 }
@@ -1931,6 +1933,11 @@ static void bt_avrcp_hdl_vendor_depend_cmd_cfm(bts2_app_stru *bts2_app_data)
     U8 idx = bt_avrcp_get_connection_by_addr(bts2_app_data, &avrcmsg->bd);
     INFO_TRACE("<< avrcp vndor cmd cfm\n");
 
+    if (avrcmsg->data == NULL)
+    {
+        return;
+    }
+
     if (avrcmsg->c_type == AVRCP_CR_INTERIM || avrcmsg->c_type == AVRCP_CR_CHANGED)
     {
         if (avrcmsg->prof_id == BT_UUID_AVRCP_CT)
@@ -1964,38 +1971,46 @@ static void bt_avrcp_hdl_vendor_depend_cmd_cfm(bts2_app_stru *bts2_app_data)
                 {
                 case AVRCP_VENDOR_DEPENDENT_EVENT_VOLUME_CHANGED:
                 {
-                    U8 volume = avrcmsg->data[9];
+                    U8 volume = avrcmsg->data[9] & 0x7Fu;
                     // TODO: remote update volume, set our
 
                     INFO_TRACE("<< VOLUME_CHANGED  volume%x\n", volume);
 
-#ifdef AUDIO_USING_MANAGER
-                    uint8_t relative_volume = bt_interface_avrcp_abs_vol_2_local_vol(volume, audio_server_get_max_volume());
-#if defined(CFG_AVRCP)
-                    bt_interface_bt_event_notify(BT_NOTIFY_AVRCP, BT_NOTIFY_AVRCP_ABSOLUTE_VOLUME, &relative_volume, sizeof(uint8_t));
-#endif
-#endif
-
                     if (avrcmsg->c_type == AVRCP_CR_CHANGED)
                     {
+#ifdef AUDIO_USING_MANAGER
+                        uint8_t relative_volume = bt_interface_avrcp_abs_vol_2_local_vol(volume, audio_server_get_max_volume());
+#if defined(CFG_AVRCP)
+                        bt_interface_bt_event_notify(BT_NOTIFY_AVRCP, BT_NOTIFY_AVRCP_ABSOLUTE_VOLUME, &relative_volume, sizeof(uint8_t));
+#endif
+#endif
                         bt_avrcp_volume_register_request(bts2_app_data, &avrcmsg->bd);
 
-                        if (!bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle)
+                        if (idx < CFG_MAX_AVRCP_CONN_NUM)
                         {
-                            bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle = rt_timer_create("avrcp_vol_timeout", bt_avrcp_vol_timeout_handler, (void *)&bts2_app_data->avrcp_inst.conn[idx].rmt_bd, rt_tick_from_millisecond(500), RT_TIMER_FLAG_SOFT_TIMER);
+                            if (!bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle)
+                            {
+                                bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle = rt_timer_create("avrcp_vol_timeout", bt_avrcp_vol_timeout_handler, (void *)&bts2_app_data->avrcp_inst.conn[idx].rmt_bd, rt_tick_from_millisecond(500), RT_TIMER_FLAG_SOFT_TIMER);
+                            }
+                            else
+                            {
+                                rt_timer_stop(bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle);
+                            }
+                            if (bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle)
+                            {
+                                rt_timer_start(bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle);
+                            }
                         }
-                        else
-                        {
-                            rt_timer_stop(bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle);
-                        }
-                        rt_timer_start(bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle);
                     }
                     else if (avrcmsg->c_type == AVRCP_CR_INTERIM)
                     {
-                        if (bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle)
+                        if (idx < CFG_MAX_AVRCP_CONN_NUM && bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle)
                         {
                             rt_timer_stop(bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle);
                         }
+#if defined(CFG_AVRCP)
+                        bt_interface_bt_event_notify(BT_NOTIFY_AVRCP, BT_NOTIFY_AVRCP_VOLUME_CHANGED_REGISTER, NULL, 0);
+#endif
                     }
                     break;
                 }
@@ -2175,6 +2190,36 @@ static void bt_avrcp_hdl_vendor_depend_cmd_cfm(bts2_app_stru *bts2_app_data)
         {
             INFO_TRACE("set absolute volume success\n");
             bts2_app_data->avrcp_inst.abs_volume_pending = 0;
+        }
+    }
+    else if (avrcmsg->c_type == AVRCP_CR_REJECT || avrcmsg->c_type == 0x08)
+    {
+        U8 pdu_id = avrcmsg->data[4];
+        U8 company_id[4];
+        bmemcpy(&company_id, avrcmsg->data, sizeof(U32));
+
+        if (bmemcmp(VENDOR_DEPENDENT_BLUETOOTH_SIG_ID, company_id, 4) == 0)
+        {
+            if (pdu_id == AVRCP_VENDOR_DEPENDENT_PDU_ID_SET_ABSOLUTE_VOLUME)
+            {
+                INFO_TRACE("set absolute volume rejected c_type=%x\n", avrcmsg->c_type);
+                bts2_app_data->avrcp_inst.abs_volume_pending = 0;
+                if (idx < CFG_MAX_AVRCP_CONN_NUM)
+                {
+                    bts2_app_data->avrcp_inst.conn[idx].rmt_abs_sup = 0;
+                }
+            }
+            else if (pdu_id == AVRCP_VENDOR_DEPENDENT_PDU_ID_REGISTER_NOTIFICATION)
+            {
+                if (idx < CFG_MAX_AVRCP_CONN_NUM)
+                {
+                    if (bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle)
+                    {
+                        rt_timer_stop(bts2_app_data->avrcp_inst.conn[idx].avrcp_vol_time_handle);
+                    }
+                    bts2_app_data->avrcp_inst.conn[idx].rmt_abs_sup = 0;
+                }
+            }
         }
     }
 
@@ -2461,12 +2506,13 @@ static void bt_avrcp_hdl_conn_cfm(bts2_app_stru *bts2_app_data)
 #endif
 
             //!How to determine the avrcp role of the local device
+            bts2_app_data->avrcp_inst.abs_volume_pending = 0;
+            bts2_app_data->avrcp_inst.conn[idx].rmt_abs_sup = 0;
             U8 role = bt_avrcp_get_role_by_addr(bts2_app_data, &msg->bd);
             bt_avrcp_get_capabilities_request(bts2_app_data, &msg->bd);
             if (role == AVRCP_CT)
             {
                 bt_avrcp_get_play_status_request(bts2_app_data, &msg->bd);
-                bts2_app_data->avrcp_inst.abs_volume_pending = 0;
             }
         }
         else
@@ -2501,7 +2547,9 @@ void bt_avrcp_close_boundary_condition(bts2_app_stru *bts2_app_data)
         {
             bts2_app_data->avrcp_inst.conn[idx].abs_vol_support = 0;
             bts2_app_data->avrcp_inst.conn[idx].play_status_notify = 0;
+            bts2_app_data->avrcp_inst.conn[idx].rmt_abs_sup = 0;
         }
+        bts2_app_data->avrcp_inst.abs_volume_pending = 0;
 #if defined(CFG_AVRCP)
         bt_interface_bt_event_notify(BT_NOTIFY_AVRCP, BT_NOTIFY_AVRCP_CLOSE_COMPLETE, NULL, 0);
         INFO_TRACE("<< URC av had been disabled \n");
@@ -2594,12 +2642,13 @@ void bt_avrcp_msg_handler(bts2_app_stru *bts2_app_data)
             INFO_TRACE("URC avrcp conn,ind\n");
 #endif
             //!How to determine the avrcp role of the local device
+            bts2_app_data->avrcp_inst.abs_volume_pending = 0;
+            bts2_app_data->avrcp_inst.conn[idx].rmt_abs_sup = 0;
             U8 role = bt_avrcp_get_role_by_addr(bts2_app_data, &msg->bd);
             bt_avrcp_get_capabilities_request(bts2_app_data, &msg->bd);
             if (role == AVRCP_CT)
             {
                 bt_avrcp_get_play_status_request(bts2_app_data, &msg->bd);
-                bts2_app_data->avrcp_inst.abs_volume_pending = 0;
             }
         }
         else
@@ -2672,7 +2721,9 @@ void bt_avrcp_msg_handler(bts2_app_stru *bts2_app_data)
         {
             bts2_app_data->avrcp_inst.conn[idx].abs_vol_support = 0;
             bts2_app_data->avrcp_inst.conn[idx].play_status_notify = 0;
+            bts2_app_data->avrcp_inst.conn[idx].rmt_abs_sup = 0;
         }
+        bts2_app_data->avrcp_inst.abs_volume_pending = 0;
         INFO_TRACE("BTS2MU_AVRCP_DISB_CFM\n");
         break;
     }
